@@ -1,6 +1,9 @@
 //! Live proof of RAG search (ADR 0019, brick 5) — above all **acceptance #4**:
 //! a `search()` on a `tenant_scoped` model never returns another tenant's rows,
-//! because the tenant filter is pre-applied through the one compiler.
+//! because the tenant filter is pre-applied through the one compiler. The model
+//! is `tenant_scoped`, so every search runs under `db::with_tenant` — without a
+//! tenant in scope the pre-filter refuses (`TenantScopeMissing`), like any read
+//! (ngolacloud/dorm#50; `scope_live.rs` proves that without a model server).
 //!
 //! Gated on `embed-ollama` + a DSN; skips otherwise.
 //!
@@ -134,13 +137,16 @@ async fn search_is_tenant_isolated_and_semantically_relevant() {
     assert_eq!(stats.upserts, 4, "indexed four records: {stats:?}");
 
     // TYPED, tenant-scoped: ask acme about the email problem.
-    let hits = Ticket::objects()
-        .filter(ticket::tenant.eq("acme"))
-        .semantic("o webmail recusa a palavra-passe e não abre a caixa de correio")
-        .limit(10)
-        .search()
-        .await
-        .expect("typed search");
+    let hits = db::with_tenant(
+        "acme",
+        Ticket::objects()
+            .filter(ticket::tenant.eq("acme"))
+            .semantic("o webmail recusa a palavra-passe e não abre a caixa de correio")
+            .limit(10)
+            .search(),
+    )
+    .await
+    .expect("typed search");
     assert!(!hits.is_empty(), "acme has matching tickets");
     // ACCEPTANCE #4: never another tenant's rows.
     for h in &hits {
@@ -156,46 +162,58 @@ async fn search_is_tenant_isolated_and_semantically_relevant() {
         hits[0].item.title, "Não consigo aceder ao email",
         "the email query ranks the email ticket first"
     );
-    let billing = Ticket::objects()
-        .filter(ticket::tenant.eq("acme"))
-        .semantic("fui cobrado duas vezes no cartão de crédito")
-        .search()
-        .await
-        .expect("billing search");
+    let billing = db::with_tenant(
+        "acme",
+        Ticket::objects()
+            .filter(ticket::tenant.eq("acme"))
+            .semantic("fui cobrado duas vezes no cartão de crédito")
+            .search(),
+    )
+    .await
+    .expect("billing search");
     assert_eq!(
         billing[0].item.title, "Fatura cobrada em duplicado",
         "the billing query ranks the billing ticket first"
     );
 
     // The symmetric check: globex's email ticket is reachable only under globex.
-    let globex = Ticket::objects()
-        .filter(ticket::tenant.eq("globex"))
-        .semantic("não consigo entrar no email")
-        .search()
-        .await
-        .expect("globex search");
+    let globex = db::with_tenant(
+        "globex",
+        Ticket::objects()
+            .filter(ticket::tenant.eq("globex"))
+            .semantic("não consigo entrar no email")
+            .search(),
+    )
+    .await
+    .expect("globex search");
     assert!(globex.iter().all(|h| h.item.tenant == "globex"));
     assert!(globex
         .iter()
         .any(|h| h.item.title == "Falha de login no email corporativo"));
 
     // HYBRID + min_score still respects the tenant.
-    let hybrid = Ticket::objects()
-        .filter(ticket::tenant.eq("acme"))
-        .semantic("email")
-        .hybrid(0.7)
-        .limit(5)
-        .search()
-        .await
-        .expect("hybrid search");
+    let hybrid = db::with_tenant(
+        "acme",
+        Ticket::objects()
+            .filter(ticket::tenant.eq("acme"))
+            .semantic("email")
+            .hybrid(0.7)
+            .limit(5)
+            .search(),
+    )
+    .await
+    .expect("hybrid search");
     assert!(hybrid.iter().all(|h| h.item.tenant == "acme"));
 
     // DYNAMIC path: same isolation, resolved through the registry.
-    let rows = semantic_search(
-        "Ticket",
-        "problema de email",
-        &[("tenant".to_string(), Value::Text("globex".into()))],
-        &SearchOptions::default(),
+    let rows = db::with_tenant(
+        "globex",
+        semantic_search(
+            "Ticket",
+            "problema de email",
+            &[("tenant".to_string(), Value::Text("globex".into()))],
+            &SearchOptions::default(),
+        ),
     )
     .await
     .expect("dynamic search");

@@ -7,7 +7,19 @@
 //! `tenant_scoped` model folds in the tenant predicate (reads/updates/deletes) or
 //! the tenant column value (inserts) before handing a plain `Plan` to the pure
 //! compiler. Every execution path in `dorm-core` compiles through these helpers,
-//! so no surface built on them can forget the filter.
+//! so a surface that executes through `QuerySet`/`Manager` or the dynamic
+//! `*_value_rows` functions cannot forget the filter.
+//!
+//! The guarantee holds only for code that goes *through* this seam. A crate that
+//! builds a `Plan` and compiles it itself must call these helpers, not
+//! `compiler::compile_*_on`: the pure compiler never adds the tenant predicate or
+//! the soft-delete filter on its own. (`dorm-rag`'s pk pre-filter, shared by the
+//! semantic search and the `dorm-mcp` aggregates, once compiled directly and
+//! read across tenants and soft-deleted rows — ngolacloud/dorm#50.) A *preview*
+//! that shows the plan as built, before scoping, such as [`QuerySet::sql`], is
+//! the deliberate exception: it returns no rows.
+//!
+//! [`QuerySet::sql`]: crate::queryset::QuerySet::sql
 //!
 //! Fail-closed: a `tenant_scoped` model compiled with no tenant in scope, and not
 //! under [`db::with_system_scope`], is

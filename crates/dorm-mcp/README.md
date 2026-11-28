@@ -19,7 +19,11 @@ Configure it in Claude Desktop / Claude Code:
 ```
 
 Read-only in this release: `list_models`, `describe_model`, `query`, `get`,
-`count`, `aggregate`, `semantic_search` (over `dorm-rag`). The write tools
+`count`, `aggregate`, `semantic_search` (over `dorm-rag`). Every read compiles
+through DORM's scope seam: for a `tenant_scoped` model it is constrained to the
+tenant in scope (the `--tenant`, or the host's `with_tenant`) and refused with no
+tenant at all; soft-deleted rows are hidden. `count`/`aggregate`/`semantic_search`
+see exactly the rows `query` would. The write tools
 (`insert`/`update`/`delete` behind `--write`, with `dry_run` and row caps) and
 HTTP/OAuth transport are the next brick.
 

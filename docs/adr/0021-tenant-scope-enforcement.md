@@ -101,6 +101,15 @@ convergem, mantendo o compilador puro.
 - Superfícies que compilam directamente: o **MCP** passou a correr cada tool sob
   `with_tenant` (`tools.rs::execute`); o **worker RAG** lê a linha-fonte sob
   `with_system_scope` (`worker.rs`), por ser um indexador inter-inquilino.
+- **Pré-filtro do RAG e agregados do MCP (ngolacloud/dorm#50).** O
+  `dorm_rag::search::pk_subquery` — a subconsulta de chaves primárias da pesquisa
+  semântica (`execute`) e do `count`/`aggregate` do MCP (`run_scalar_aggregate`) —
+  compilava com `compile_select_on` directamente, por fora do *seam*: lia todos os
+  inquilinos (sem fail-close) e as linhas soft-deleted. Passou a compilar por
+  `scope::compile_select`. Regra: código fora do `dorm-core` que compila um `Plan`
+  para executar usa `scope::*`, nunca `compiler::compile_*_on`. Provas:
+  `dorm-rag/tests/prefilter_scope.rs` (offline), `dorm-rag/tests/scope_live.rs` e
+  `dorm-mcp/tests/scope_live.rs` (pgvector).
 - **Por fazer (follow-up):** a geração de DDL de RLS + `SET LOCAL dorm.tenant` por
   transacção (defesa em profundidade para `:raw`), e migrar o **Studio** para o
   *seam*. O `set_local` seguro (ADR 0023) já existe para quando a RLS entrar.

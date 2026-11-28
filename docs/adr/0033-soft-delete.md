@@ -17,7 +17,8 @@ mexer em `FieldMeta`/`ModelMeta` nem no compilador**.
 
 - **Filtro por omissão.** A costura acrescenta `deleted_at IS NULL` a todo o
   SELECT/count/exists/aggregate/update de um modelo soft-delete, escondendo as
-  linhas apagadas.
+  linhas apagadas. Isto inclui o pré-filtro da pesquisa RAG e o
+  `count`/`aggregate` do MCP, que compilam pela costura desde ngolacloud/dorm#50.
 - **`delete()` vira stamp.** Num modelo soft-delete, `compile_delete` emite um
   `UPDATE SET deleted_at = now()` (ligado como `Value::Timestamp`) em vez de um
   `DELETE`, sobre o plano já filtrado por `deleted_at IS NULL` (só apaga vivas).

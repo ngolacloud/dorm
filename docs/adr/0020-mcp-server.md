@@ -53,7 +53,9 @@ Read tools, always present: `list_models`; `describe_model` (fields, types,
 forward and reverse relations by `related_name`, whether it has RAG, whether it is
 `tenant_scoped`); `query` (JSON filters using the `filter_str` keys —
 `name__icontains`, `apps__name` — plus `order_by`, `limit`/`offset`, `values`,
-over `fetch_value_rows`); `get`; `count`; `aggregate`; and `semantic_search` across
+over `fetch_value_rows`); `get`; `count` and `aggregate` (over the same
+scope-seamed pk pre-filter as RAG search, so they see exactly the rows `query`
+would — tenant, fail-closed, soft delete; ngolacloud/dorm#50); and `semantic_search` across
 one or more models returning `{model, pk, score, excerpt}` so the agent feeds those
 pks into the next tool. **No tool accepts raw SQL** — the ADR 0005 `:raw` valve is
 not exposed.
