@@ -13,7 +13,8 @@
 //! Every test picks its own tenant slug and filters by it, so the suite is safe
 //! to run in parallel and safe to re-run against a database that already has
 //! rows in it. Nothing here truncates: a test that truncates a shared table is
-//! a test that fails when a colleague runs the suite at the same time.
+//! a test that fails when a colleague runs the suite at the same time. "Its own"
+//! is checked, offline, by `every_test_seeds_a_tenant_of_its_own`.
 
 use dorm_core::prelude::*;
 use dorm_core::queryset::QuerySet;
@@ -166,6 +167,56 @@ macro_rules! e2e {
             });
         }
     };
+}
+
+/// Every test seeds a tenant of its own. Checked offline, on every `cargo test`.
+///
+/// `seed` clears the tenant's applications before the body runs, and the harness
+/// runs the tests in parallel. Two tests that share a slug therefore delete each
+/// other's rows whenever they overlap. That is how
+/// `a_savepoint_rolls_back_without_losing_the_outer_work` read back `[]` in CI:
+/// the `get_or_create` regression test reused `"acme-savepoint"`, and its `seed`
+/// landed between the savepoint test's commit and its read. The two bulk tests
+/// shared `"acme-bulk"` the same way. No timing makes that safe; only not sharing
+/// does.
+///
+/// Not `#[ignore]` and no database: it reads this file's own source.
+#[test]
+fn every_test_seeds_a_tenant_of_its_own() {
+    let lines: Vec<&str> = include_str!("typed_e2e.rs").lines().collect();
+    let first_literal = |text: &str| -> Option<String> {
+        let start = text.find('"')? + 1;
+        let len = text[start..].find('"')?;
+        Some(text[start..start + len].to_string())
+    };
+
+    let mut owners = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim_start();
+        // `e2e!(name, "slug", ..` on one line, or the name and the slug on the
+        // two lines after a bare `e2e!(`; and a direct `= seed("slug")`.
+        let slug = if line.starts_with("e2e!(") {
+            let window = lines[i..(i + 3).min(lines.len())].join("\n");
+            first_literal(&window)
+        } else if line.contains("= seed(\"") && !line.starts_with("//") {
+            first_literal(line)
+        } else {
+            continue;
+        };
+        let slug = slug.unwrap_or_else(|| panic!("no slug found for the test at line {}", i + 1));
+        owners.entry(slug).or_default().push(i + 1);
+    }
+
+    let seeded: usize = owners.values().map(Vec::len).sum();
+    assert!(
+        seeded >= 15,
+        "the scan found only {seeded} seeded tests; is it still reading the macro right?"
+    );
+    let shared: Vec<_> = owners.iter().filter(|(_, at)| at.len() > 1).collect();
+    assert!(
+        shared.is_empty(),
+        "tests that share a tenant slug delete each other's rows in parallel: {shared:?}"
+    );
 }
 
 // ------------------------------------------------------- the acceptance script
@@ -634,28 +685,31 @@ e2e!(bulk_create_inserts_in_one_statement, "acme-bulk", |t, p| {
         .expect("cleanup");
 });
 
+// `with_read_only`, not `set_read_only`: the process-wide flag would make every
+// test running alongside this one read-only too (a `ReadOnly("delete")` in the
+// 70k bulk test's pre-clean, or `two_sessions_..`'s "did not leak" assertion).
 e2e!(
     a_read_only_session_refuses_a_write_before_it_reaches_sql,
     "acme-readonly",
     |t, p| {
-        db::set_read_only(true);
-        let err = Application::objects()
-            .create(NewApplication {
+        let err = db::with_read_only(
+            true,
+            Application::objects().create(NewApplication {
                 tenant: t.as_fk(),
                 plan: p.as_fk(),
                 name: "nope".into(),
-            })
-            .await
-            .expect_err("a read-only session must refuse this");
+            }),
+        )
+        .await
+        .expect_err("a read-only session must refuse this");
         // The refusal names the operation rather than surfacing a PostgreSQL
         // error about a read-only transaction.
         assert!(
             matches!(err, Error::ReadOnly("create")),
             "expected ReadOnly(\"create\"), got {err}"
         );
-        db::set_read_only(false);
 
-        // And the session still works once the flag is cleared.
+        // And the session still works outside the read-only scope.
         let app = Application::objects()
             .create(NewApplication {
                 tenant: t.as_fk(),
@@ -679,11 +733,11 @@ e2e!(
 // with a row committed *before* the block — a guaranteed `23505`.
 e2e!(
     get_or_create_unique_violation_does_not_poison_the_outer_transaction,
-    "acme-savepoint",
+    "acme-goc-poison",
     |t, _p| {
         let _ = t;
-        let dup_slug = "acme-savepoint-dup";
-        let miss_slug = "acme-savepoint-miss";
+        let dup_slug = "acme-goc-poison-dup";
+        let miss_slug = "acme-goc-poison-miss";
 
         // Seed the conflicting row, committed, outside any transaction.
         Tenant::objects()
@@ -743,7 +797,7 @@ e2e!(
 // can carry must succeed by chunking. 70 000 tenants × 2 columns = 140 000 bound
 // parameters, well over the protocol's 65 535 `u16` ceiling — one statement
 // overflows and fails; chunked, it is three statements in one transaction.
-e2e!(bulk_create_of_70000_rows_succeeds, "acme-bulk", |_t, _p| {
+e2e!(bulk_create_of_70000_rows_succeeds, "acme-70k", |_t, _p| {
     let prefix = "acme-bulk-row-";
 
     // Clear leftovers from any prior interrupted run (slug is unique).
