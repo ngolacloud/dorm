@@ -6,9 +6,14 @@
 //! * Dynamic: [`semantic_search`] resolves everything through the registry, for
 //!   the REPL and MCP.
 //!
-//! **Pre-filtering is mandatory and goes through the one compiler.** The query
-//! set's own filters — the tenant included — are compiled by `compile_select_on`
-//! into a subquery of primary keys, and the vector search ranks only those keys.
+//! **Pre-filtering is mandatory and goes through the one compiler, behind the
+//! scope seam.** The query set's own filters are compiled by
+//! [`dorm_core::scope::compile_select`] into a subquery of primary keys, and the
+//! vector search ranks only those keys. The seam is what adds the ambient
+//! tenant for a `tenant_scoped` model (fail-closed with
+//! [`Error::TenantScopeMissing`] when none is in scope, unless
+//! [`db::with_system_scope`]) and hides soft-deleted rows (unless
+//! [`db::with_deleted`]) — exactly as for any other read (ADR 0021, ADR 0033).
 //! No filter SQL is written by hand, and the query vector is a bound parameter
 //! with a cast (`$n::text::vector`) — the `Value` enum gains no variant. Because
 //! the subquery's parameters are bound **first**, its `$1..$m` keep their numbers
@@ -18,13 +23,14 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use dorm_core::compiler::{self, Plan, Sql};
+use dorm_core::compiler::{Plan, Sql};
 use dorm_core::db;
 use dorm_core::error::{Error, Result};
 use dorm_core::expr::Q;
 use dorm_core::model::Model;
 use dorm_core::queryset::QuerySet;
 use dorm_core::registry;
+use dorm_core::scope;
 use dorm_core::value::Value;
 
 use crate::embedder::{default_embedder, Embedder};
@@ -159,11 +165,22 @@ fn build_search_sql(
     (format!("{core}\n{tail}"), params)
 }
 
-/// Compile a plan's filters (the tenant included) into a subquery that selects
-/// only the primary key — no order, no limit, no annotations. The one place this
-/// "pre-filter as a pk subquery" is built, shared by RAG search here and by the
-/// MCP `count`/`aggregate` tools, so a change to the pre-filtering rule lives in
-/// a single spot.
+/// Compile a plan's filters into a subquery that selects only the primary key —
+/// no order, no limit, no annotations. The one place this "pre-filter as a pk
+/// subquery" is built, shared by RAG search here and by the MCP
+/// `count`/`aggregate` tools, so a change to the pre-filtering rule lives in a
+/// single spot.
+///
+/// It compiles through the scope seam ([`scope::compile_select`]), so the
+/// subquery carries the same guards as every other read:
+///
+/// * for a `tenant_scoped` model, the ambient tenant ([`db::with_tenant`]) — and
+///   with no tenant in scope it refuses with [`Error::TenantScopeMissing`]
+///   rather than reading every tenant, unless the caller is under the audited
+///   [`db::with_system_scope`];
+/// * for a soft-delete model, `deleted_at IS NULL`, unless [`db::with_deleted`].
+///
+/// Like any scoped read, the SQL therefore depends on the task-local scope.
 pub fn pk_subquery(plan: &Plan) -> Result<Sql> {
     let pk = plan.model.primary_key().ok_or_else(|| {
         Error::Config(format!(
@@ -180,7 +197,7 @@ pub fn pk_subquery(plan: &Plan) -> Result<Sql> {
     pf.distinct = false;
     pf.annotations = Vec::new();
     pf.select_related = Vec::new();
-    compiler::compile_select_on(&pf, db::dialect())
+    scope::compile_select(&pf)
 }
 
 /// Run a search described by `plan`'s filters and the already-computed query

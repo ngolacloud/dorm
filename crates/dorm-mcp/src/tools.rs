@@ -231,8 +231,11 @@ fn tool(name: &str, description: &str, input_schema: Json, read_only: bool) -> J
 /// When the server is bound to a tenant, the whole call runs inside
 /// [`db::with_tenant`], so the core scope seam injects
 /// and enforces the tenant for every `tenant_scoped` model (ADR 0021) — the
-/// server's own tenant, never a tool argument. The handlers below still push the
-/// tenant for the backends the seam does not cover (e.g. RAG's direct compile),
+/// server's own tenant, never a tool argument. Every read — `query`/`get`, the
+/// `count`/`aggregate` pre-filter and `semantic_search` (both via
+/// `dorm_rag::search::pk_subquery`) — compiles through that seam, so it also
+/// fails closed with no tenant in scope and hides soft-deleted rows (ADR 0033).
+/// The handlers below still push the server's tenant as an explicit filter too,
 /// which is harmless when the seam also adds it.
 pub async fn execute(cfg: &ServerConfig, name: &str, args: &Json) -> Result<String> {
     match &cfg.tenant {
@@ -614,8 +617,10 @@ fn capped_limit(cfg: &ServerConfig, args: &Json) -> i64 {
 
 /// Run grouping-free aggregates over the plan's filters, reusing the compiler for
 /// the WHERE: a `SELECT <exprs> FROM <table> t WHERE t.<pk> IN (<filtered pks>)`.
-/// Every expression is cast to text and read back, so no numeric type has to be
-/// guessed.
+/// The pk subquery is compiled behind the scope seam, so the aggregate sees only
+/// the rows a `query` would: the tenant in scope (fail-closed without one) and
+/// no soft-deleted rows. Every expression is cast to text and read back, so no
+/// numeric type has to be guessed.
 async fn run_scalar_aggregate(
     meta: &'static ModelMeta,
     plan: &Plan,
@@ -624,7 +629,7 @@ async fn run_scalar_aggregate(
     let pk = meta
         .primary_key()
         .ok_or_else(|| Error::Config(format!("model `{}` has no primary key", meta.name)))?;
-    // The same compiler-built pk pre-filter the RAG search uses — one place.
+    // The same scoped pk pre-filter the RAG search uses — one place.
     let sub = dorm_rag::search::pk_subquery(plan)?;
 
     // The SQL alias is a server-generated positional name (`a0`, `a1`, …), never
