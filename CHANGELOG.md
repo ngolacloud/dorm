@@ -20,6 +20,23 @@ The workspace itself is at `0.2.0`.
   tenant/scope isolation, credential and data exposure), this `CHANGELOG.md`, and
   `.github/` issue and pull-request templates.
 
+### Security
+
+- `dorm-rag` (unreleased, after 0.1.0): semantic search no longer bypasses tenant
+  scope and soft delete. The primary-key pre-filter (`search::pk_subquery`) now
+  compiles through `dorm_core::scope::compile_select` instead of the pure
+  `compile_select_on`. On a `tenant_scoped` model, a search returns only the
+  tenant in scope and fails closed with `TenantScopeMissing` when no tenant is in
+  scope (unless `db::with_system_scope`). Soft-deleted rows are hidden unless
+  `db::with_deleted`. Before this fix, a search returned other tenants' rows and
+  soft-deleted rows ([#50](https://github.com/ngolacloud/dorm/issues/50)).
+- `dorm-mcp` (unreleased, after 0.1.0): the `count` and `aggregate` tools now go
+  through the same scoped pre-filter, and so does the affected-row count behind
+  the write cap and the `dry_run` estimate. They count exactly the rows `query`
+  returns. Before this fix they counted soft-deleted rows, and with no server
+  `--tenant` they counted every tenant instead of the host's ambient tenant, or
+  instead of refusing ([#50](https://github.com/ngolacloud/dorm/issues/50)).
+
 ## Baseline — current published versions
 
 These are the versions each crate currently sits at. Pre-1.0 crates may still make
