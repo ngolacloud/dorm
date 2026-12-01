@@ -79,7 +79,7 @@ deadpool-postgres = { version = "0.14", default-features = false, features = ["r
 tokio-postgres-rustls = { version = "0.14" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = { version = "2" }
-webpki-roots = { version = "0.26" }
+webpki-roots = { version = "1.0" }
 postgres-openssl = { version = "0.5" }
 openssl = { version = "0.10" }
 inventory = { version = "0.3" }
