@@ -2069,14 +2069,14 @@ fn mysql_disabled() -> Error {
 /// connection, and every other task works on a different one. SQLite has one
 /// connection for the whole process, so the only way another task cannot observe
 /// the connection mid-`BEGIN` is to deny it the connection for the transaction's
-/// scope. That is [`TX_LOCK`]: an async mutex the outer `atomic` holds from
+/// scope. That is `TX_LOCK`: an async mutex the outer `atomic` holds from
 /// `BEGIN` to `COMMIT`/`ROLLBACK`, and that every standalone statement acquires
 /// per call. The per-statement `Mutex` on the connection itself is still taken
 /// inside each `spawn_blocking` — but it is released between statements, so it
 /// cannot be what keeps a transaction private; `TX_LOCK` is.
 ///
 /// Inside the transaction, the closure's own `fetch`/`run` must *not* re-acquire
-/// `TX_LOCK` — the transaction already holds it — so a [`SQLITE_TX`] task-local
+/// `TX_LOCK` — the transaction already holds it — so a `SQLITE_TX` task-local
 /// marks the scope and those calls run straight on the connection.
 #[cfg(feature = "sqlite")]
 mod sqlite {
@@ -2530,7 +2530,8 @@ mod sqlite {
 /// `sqlite` module. Like SQLite it reads the DSN from the process environment and
 /// does not use the `Database` handle — session/replica wait for the Database↔
 /// Driver refactor. The non-scalar types travel as text/native values via
-/// [`value_to_mysql`]/the `mysql_*` decoders in [`crate::row`].
+/// [`value_to_mysql`](crate::row::value_to_mysql)/the `mysql_*` decoders in
+/// [`crate::row`].
 ///
 /// Every connection checkout runs the `setup` statements: **`ANSI_QUOTES`** so the
 /// compiler's double-quoted identifiers are identifiers, not string literals;
