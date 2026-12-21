@@ -7,6 +7,24 @@
 //! resource** (a unique key). Plus expiring **leases** so a single reconciler is
 //! active per partition.
 //!
+//! # At-least-once means somebody has to reclaim
+//!
+//! A claim is a *lease*, not a transfer: `dequeue` stamps `locked_at`/`locked_by`
+//! and the worker is expected to finish. A worker that dies mid-handle finishes
+//! nothing, so its job stays `running` — and nothing in SQL notices on its own.
+//! [`reclaim_expired`] is what notices: it is the sweeper a deployment runs
+//! beside its workers, and without it a crashed worker's job is lost for good.
+//!
+//! That is not merely a lost job. The `unique_active` index covers
+//! `('pending', 'running')`, so a job wedged in `running` **blocks every future
+//! enqueue with the same `unique_key`** — one crash would otherwise poison that
+//! key for the life of the database. Reclaiming is what unblocks it.
+//!
+//! [`complete`] and [`fail`] are **fenced** on `locked_by` for the same reason:
+//! once a lease can be reclaimed two workers can believe they hold the same job,
+//! and the one whose lease expired must not write its verdict over the one that
+//! now holds it.
+//!
 //! Optional and one-way: `dorm-core` never depends on this crate, so a project
 //! that does not use it has an unchanged dependency graph.
 
@@ -177,40 +195,133 @@ pub async fn dequeue(queue: &str, worker: &str) -> Result<Option<Job>> {
     }))
 }
 
-/// Mark a job done.
-pub async fn complete(id: i64) -> Result<()> {
-    db::run(
-        &format!("UPDATE {JOBS} SET state = 'done', updated_at = now() WHERE id = $1"),
-        &[Value::I64(id)],
+/// Mark a job done, if `worker` still holds its lease.
+///
+/// Returns `false` when it does not — the lease expired and someone else has the
+/// job, or it is no longer `running` at all. A worker that gets `false` has
+/// finished work that is no longer its own to report, and must not treat it as
+/// done: whoever holds the job now will report it.
+///
+/// The fence is `locked_by`, not the id, because an id alone is not a claim.
+pub async fn complete(id: i64, worker: &str) -> Result<bool> {
+    let rows = db::sql(
+        &format!(
+            "UPDATE {JOBS} SET state = 'done', locked_by = NULL, locked_at = NULL, \
+                 updated_at = now() \
+             WHERE id = $1 AND state = 'running' AND locked_by = $2 \
+             RETURNING id"
+        ),
+        &[Value::I64(id), Value::Text(worker.to_string())],
     )
     .await?;
-    Ok(())
+    Ok(!rows.is_empty())
 }
 
-/// Record a failure: reschedule with `backoff_ms` while attempts remain, else
-/// dead-letter (`state = 'dead'`). Returns `true` when the job was dead-lettered.
-pub async fn fail(id: i64, error: &str, backoff_ms: i64) -> Result<bool> {
+/// What [`fail`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// `worker` does not hold this job: nothing was written. Its lease expired
+    /// and the job was reclaimed, or it is not `running` at all.
+    NotHeld,
+    /// Rescheduled for another attempt after the backoff.
+    Rescheduled,
+    /// Attempts exhausted: the job is `dead` and will not be claimed again.
+    DeadLettered,
+}
+
+/// Record a failure, if `worker` still holds the job's lease: reschedule with
+/// `backoff_ms` while attempts remain, else dead-letter (`state = 'dead'`).
+///
+/// Fenced on `locked_by` for the same reason as [`complete`] — a worker whose
+/// lease has been reclaimed must not reschedule, dead-letter, or overwrite
+/// `last_error` on a job that is now somebody else's.
+pub async fn fail(id: i64, worker: &str, error: &str, backoff_ms: i64) -> Result<Failure> {
     let rows = db::sql(
         &format!(
             "UPDATE {JOBS} SET \
                  state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END, \
-                 run_at = now() + ($3 || ' milliseconds')::interval, \
-                 last_error = $2, locked_by = NULL, locked_at = NULL, updated_at = now() \
-             WHERE id = $1 \
+                 run_at = now() + ($4 || ' milliseconds')::interval, \
+                 last_error = $3, locked_by = NULL, locked_at = NULL, updated_at = now() \
+             WHERE id = $1 AND state = 'running' AND locked_by = $2 \
              RETURNING state"
         ),
         &[
             Value::I64(id),
+            Value::Text(worker.to_string()),
             Value::Text(error.to_string()),
             millis(backoff_ms),
         ],
     )
     .await?;
-    Ok(rows
-        .first()
-        .map(|r| r.try_get::<String>(0).map(|s| s == "dead"))
-        .transpose()?
-        .unwrap_or(false))
+    let Some(r) = rows.first() else {
+        return Ok(Failure::NotHeld);
+    };
+    Ok(if r.try_get::<String>(0)? == "dead" {
+        Failure::DeadLettered
+    } else {
+        Failure::Rescheduled
+    })
+}
+
+/// What [`reclaim_expired`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reclaimed {
+    /// Jobs put back on the queue for another attempt.
+    pub to_pending: u64,
+    /// Jobs whose attempts were already exhausted, dead-lettered instead.
+    pub dead_lettered: u64,
+}
+
+impl Reclaimed {
+    /// How many jobs were touched at all.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.to_pending + self.dead_lettered
+    }
+}
+
+/// Put back every job on `queue` whose claim is older than `lease_ms` — the
+/// sweeper that makes "at-least-once, never stuck" true.
+///
+/// A job is reclaimed when it is `running` and `locked_at` is older than the
+/// lease. `attempts` is **not** touched: it was already incremented when the job
+/// was claimed, so the dead attempt is counted once and no more. A job whose
+/// attempts are already exhausted is dead-lettered rather than put back, which
+/// is the same policy [`fail`] applies — a worker that crashes on every attempt
+/// must not be swept around the queue for ever.
+///
+/// `lease_ms` is the caller's: it is how long a worker is trusted to be alive
+/// without saying anything, and there is no default here on purpose, because a
+/// lease shorter than a handler's real runtime hands the same job to two workers.
+/// That is safe — [`complete`] and [`fail`] are fenced — but it is wasted work,
+/// and the number that avoids it is a property of the deployment's handlers.
+pub async fn reclaim_expired(queue: &str, lease_ms: i64) -> Result<Reclaimed> {
+    let rows = db::sql(
+        &format!(
+            "UPDATE {JOBS} SET \
+                 state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END, \
+                 run_at = now(), last_error = $3, \
+                 locked_by = NULL, locked_at = NULL, updated_at = now() \
+             WHERE queue = $1 AND state = 'running' \
+               AND locked_at < now() - ($2 || ' milliseconds')::interval \
+             RETURNING state"
+        ),
+        &[
+            Value::Text(queue.to_string()),
+            millis(lease_ms),
+            Value::Text("lease expired: the worker holding this job stopped reporting".to_string()),
+        ],
+    )
+    .await?;
+    let mut out = Reclaimed::default();
+    for r in &rows {
+        if r.try_get::<String>(0)? == "dead" {
+            out.dead_lettered += 1;
+        } else {
+            out.to_pending += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Claim one job and run `handler`, completing it on success or failing it (with
@@ -231,13 +342,33 @@ where
     };
     let id = job.id;
     match handler(job).await {
-        Ok(()) => complete(id).await?,
-        Err(e) => {
-            let dead = fail(id, &e.to_string(), backoff_ms).await?;
-            if dead {
-                tracing::warn!(target: "dorm::jobs", job = id, error = %e, "job dead-lettered");
+        Ok(()) => {
+            if !complete(id, worker).await? {
+                // The lease was reclaimed while the handler ran: the work was
+                // done, but reporting it is no longer this worker's to do.
+                tracing::warn!(
+                    target: "dorm::jobs",
+                    job = id,
+                    worker,
+                    "finished a job whose lease had already been reclaimed"
+                );
             }
         }
+        Err(e) => match fail(id, worker, &e.to_string(), backoff_ms).await? {
+            Failure::DeadLettered => {
+                tracing::warn!(target: "dorm::jobs", job = id, error = %e, "job dead-lettered");
+            }
+            Failure::NotHeld => {
+                tracing::warn!(
+                    target: "dorm::jobs",
+                    job = id,
+                    worker,
+                    error = %e,
+                    "failed a job whose lease had already been reclaimed"
+                );
+            }
+            Failure::Rescheduled => {}
+        },
     }
     Ok(true)
 }
@@ -322,6 +453,23 @@ mod tests {
             "SKIP LOCKED is in dequeue, not the DDL"
         );
         assert!(ddl.contains("state IN ('pending', 'running')"));
+    }
+
+    #[test]
+    fn the_unique_index_is_why_a_wedged_job_has_to_be_reclaimed() {
+        // Not decoration: this is the line that turns one crashed worker into a
+        // `unique_key` that can never be enqueued again. If the index ever stops
+        // covering `running`, the reclaim sweeper stops being load-bearing for
+        // anything but the job itself, and this test is where that is noticed.
+        let ddl = migrations().join("\n");
+        let index = ddl
+            .lines()
+            .find(|l| l.contains("_unique_active"))
+            .expect("the unique_active index is in the DDL");
+        assert!(
+            index.contains("state IN ('pending', 'running')"),
+            "the index covers running, so a wedged job blocks its key: {index}"
+        );
     }
 
     #[test]
