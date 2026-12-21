@@ -2,8 +2,12 @@
 //!
 //! ```text
 //! DELONIX_ORM_TEST_DSN='host=127.0.0.1 port=5432 user=orm dbname=ormtest' \
-//!   cargo test -p dorm-jobs --test jobs_live -- --ignored --nocapture
+//!   cargo test -p dorm-jobs --test jobs_live -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! `--test-threads=1` is not optional: every test here truncates the two tables
+//! in `setup`, so two of them running at once would wipe each other's rows
+//! mid-assertion. Sequential, each starts from an empty queue.
 
 use dorm_core::db;
 use dorm_core::error::Error;
@@ -70,7 +74,7 @@ fn the_queue_claims_schedules_prioritises_retries_and_leases() {
         assert_eq!(job.kind, "greet");
         assert_eq!(job.payload["to"], "world");
         assert_eq!(job.attempts, 1);
-        complete(job.id).await.unwrap();
+        assert!(complete(job.id, "w1").await.unwrap(), "w1 holds it");
         assert_eq!(
             depth("q1").await.unwrap(),
             0,
@@ -213,5 +217,264 @@ fn the_queue_claims_schedules_prioritises_retries_and_leases() {
             acquire_lease("part-1", "leader-a", 300).await.unwrap(),
             "released, a takes it again"
         );
+    });
+}
+
+/// The dsn/runtime preamble every test below shares.
+fn live(body: impl std::future::Future<Output = ()>) {
+    let Some(dsn) = dsn() else {
+        eprintln!("skipped: DELONIX_ORM_TEST_DSN is not set");
+        return;
+    };
+    std::env::set_var(dorm_core::db::DSN_ENV, &dsn);
+    runtime().block_on(body);
+}
+
+/// The state of the one job on `queue`.
+async fn state_of(queue: &str) -> String {
+    let rows = db::sql(
+        "SELECT state FROM dorm_jobs WHERE queue = $1",
+        &[dorm_core::value::Value::Text(queue.into())],
+    )
+    .await
+    .expect("select state");
+    assert_eq!(rows.len(), 1, "exactly one job on {queue}");
+    rows[0].try_get::<String>(0).expect("a state")
+}
+
+/// Whether the one job on `queue` has recorded an error.
+async fn error_of(queue: &str) -> Option<String> {
+    let rows = db::sql(
+        "SELECT last_error FROM dorm_jobs WHERE queue = $1",
+        &[dorm_core::value::Value::Text(queue.into())],
+    )
+    .await
+    .expect("select last_error");
+    rows[0].try_get::<String>(0).ok()
+}
+
+#[test]
+#[ignore = "needs a Postgres (DELONIX_ORM_TEST_DSN)"]
+fn a_crashed_workers_job_comes_back_only_because_something_reclaims_it() {
+    live(async {
+        setup().await;
+        let id = enqueue("wedge", "reconcile", &nothing(), EnqueueOpts::default())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A worker claims it and then dies: no complete, no fail, ever.
+        let claimed = dequeue("wedge", "crasher").await.unwrap().expect("a job");
+        assert_eq!(claimed.id, id);
+        assert_eq!(claimed.attempts, 1, "the claim counted the attempt");
+        assert_eq!(state_of("wedge").await, "running");
+
+        // Nothing in SQL notices. This is the defect, stated as an assertion:
+        // without a sweeper the job is gone for good.
+        assert!(
+            dequeue("wedge", "w2").await.unwrap().is_none(),
+            "the job is held, and nobody else can take it"
+        );
+
+        // A sweeper with a lease the claim has not outlived changes nothing —
+        // the control that this is a timeout and not a blanket reset.
+        assert_eq!(
+            reclaim_expired("wedge", 60_000).await.unwrap(),
+            Reclaimed::default(),
+            "a claim inside its lease is left alone"
+        );
+        assert_eq!(state_of("wedge").await, "running");
+
+        // With the lease expired it comes back, once.
+        let swept = reclaim_expired("wedge", 0).await.unwrap();
+        assert_eq!(swept.to_pending, 1);
+        assert_eq!(swept.dead_lettered, 0);
+        assert_eq!(swept.total(), 1);
+        assert_eq!(state_of("wedge").await, "pending");
+        assert_eq!(
+            reclaim_expired("wedge", 0).await.unwrap().total(),
+            0,
+            "a job already put back is not swept twice"
+        );
+
+        // And it really runs again, as the same job, on its second attempt.
+        let again = dequeue("wedge", "w2").await.unwrap().expect("back");
+        assert_eq!(again.id, id, "the same job, not a copy");
+        assert_eq!(
+            again.attempts, 2,
+            "the dead attempt was counted once, by the claim that died"
+        );
+        assert!(complete(again.id, "w2").await.unwrap());
+    });
+}
+
+#[test]
+#[ignore = "needs a Postgres (DELONIX_ORM_TEST_DSN)"]
+fn a_wedged_job_stops_poisoning_its_unique_key_once_reclaimed() {
+    live(async {
+        setup().await;
+        let opts = EnqueueOpts {
+            unique_key: Some("resource-7".into()),
+            ..Default::default()
+        };
+
+        let id = enqueue("poison", "reconcile", &nothing(), opts.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        dequeue("poison", "crasher").await.unwrap().expect("a job");
+
+        // While it is genuinely running the key is blocked, and that is correct:
+        // the whole point of the unique key is one active job per resource.
+        assert!(
+            enqueue("poison", "reconcile", &nothing(), opts.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "the resource already has an active job"
+        );
+
+        // The defect is that it stays blocked for ever. After the sweep the work
+        // is pending again — so the key is still blocked, but by live work.
+        assert_eq!(reclaim_expired("poison", 0).await.unwrap().to_pending, 1);
+        assert!(
+            enqueue("poison", "reconcile", &nothing(), opts.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "still one active job, now pending rather than wedged"
+        );
+
+        // And once that work finishes the key is usable again, which is what
+        // "not poisoned" means.
+        let job = dequeue("poison", "w2").await.unwrap().expect("back");
+        assert_eq!(job.id, id);
+        assert!(complete(job.id, "w2").await.unwrap());
+        assert!(
+            enqueue("poison", "reconcile", &nothing(), opts)
+                .await
+                .unwrap()
+                .is_some(),
+            "the resource can be enqueued again"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a Postgres (DELONIX_ORM_TEST_DSN)"]
+fn an_exhausted_job_whose_lease_expires_is_dead_lettered_not_swept_for_ever() {
+    live(async {
+        setup().await;
+        enqueue(
+            "exhausted",
+            "crashy",
+            &nothing(),
+            EnqueueOpts {
+                max_attempts: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // One claim, one crash: attempts is now 1 of 1.
+        dequeue("exhausted", "crasher")
+            .await
+            .unwrap()
+            .expect("a job");
+
+        // A worker that crashes on every attempt must not be swept around the
+        // queue for ever, so the sweeper applies the same policy `fail` does.
+        let swept = reclaim_expired("exhausted", 0).await.unwrap();
+        assert_eq!(swept.dead_lettered, 1);
+        assert_eq!(swept.to_pending, 0);
+        assert_eq!(state_of("exhausted").await, "dead");
+        assert!(
+            dequeue("exhausted", "w2").await.unwrap().is_none(),
+            "a dead job is never claimed again"
+        );
+        assert!(
+            error_of("exhausted")
+                .await
+                .is_some_and(|e| e.contains("lease expired")),
+            "the row says why it died"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a Postgres (DELONIX_ORM_TEST_DSN)"]
+fn complete_and_fail_are_fenced_to_the_worker_that_holds_the_job() {
+    live(async {
+        setup().await;
+        let id = enqueue("fence", "work", &nothing(), EnqueueOpts::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let job = dequeue("fence", "holder").await.unwrap().expect("a job");
+        assert_eq!(job.id, id);
+
+        // Somebody else's verdict does not land. Not an error, not a panic: it
+        // returns the fact, because the caller is a worker that has to decide
+        // what to do with work it finished and cannot report.
+        assert!(
+            !complete(id, "impostor").await.unwrap(),
+            "an id is not a claim"
+        );
+        assert_eq!(state_of("fence").await, "running", "still the holder's");
+        assert_eq!(
+            fail(id, "impostor", "boom", 0).await.unwrap(),
+            Failure::NotHeld
+        );
+        assert_eq!(state_of("fence").await, "running");
+        assert_eq!(
+            error_of("fence").await,
+            None,
+            "an impostor does not even get to write last_error"
+        );
+
+        // The holder's does.
+        assert!(complete(id, "holder").await.unwrap());
+        assert_eq!(state_of("fence").await, "done");
+        assert!(
+            !complete(id, "holder").await.unwrap(),
+            "a job is completed once; the second call is not a claim either"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a Postgres (DELONIX_ORM_TEST_DSN)"]
+fn fail_reschedules_for_the_holder_and_dead_letters_when_attempts_run_out() {
+    live(async {
+        setup().await;
+        enqueue(
+            "verdict",
+            "flaky",
+            &nothing(),
+            EnqueueOpts {
+                max_attempts: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let first = dequeue("verdict", "w").await.unwrap().expect("a job");
+        assert_eq!(
+            fail(first.id, "w", "boom", 0).await.unwrap(),
+            Failure::Rescheduled
+        );
+        assert_eq!(state_of("verdict").await, "pending");
+
+        let second = dequeue("verdict", "w").await.unwrap().expect("again");
+        assert_eq!(second.attempts, 2, "second of two");
+        assert_eq!(
+            fail(second.id, "w", "boom again", 0).await.unwrap(),
+            Failure::DeadLettered
+        );
+        assert_eq!(state_of("verdict").await, "dead");
     });
 }

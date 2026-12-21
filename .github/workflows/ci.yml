@@ -76,3 +76,9 @@ jobs:
         run: cargo test -p dorm-models --test sync_live -- --nocapture
       - name: Typed API end to end
         run: cargo test -p dorm-models --test typed_e2e -- --ignored --nocapture
+      # The job queue's only real-database suite. It was written against a
+      # Postgres and then never run by anything: this lane already has one, so
+      # the gap was the step, not the database. `--test-threads=1` because every
+      # test in it truncates the two tables.
+      - name: Jobs (claiming, leases, the reclaim sweeper and the fences)
+        run: cargo test -p dorm-jobs --test jobs_live -- --ignored --nocapture --test-threads=1
