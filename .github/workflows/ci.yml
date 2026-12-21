@@ -33,6 +33,14 @@ jobs:
 
   # Documentation builds with intra-doc links treated as errors: a broken
   # `[`Lookup`]` or a dangling module reference fails here rather than shipping.
+  #
+  # `--all-features` is here because without it the gate was blind to most of
+  # what it claims to check. The two flags cover different halves —
+  # `--document-private-items` reaches a private item, `--all-features` reaches
+  # an item behind a feature — and a doc comment needs both to be rendered at
+  # all. Measured on `f0859ff`: this command with both flags failed with **seven**
+  # broken intra-doc links across `dorm-core` and `dorm-messaging`, every one of
+  # them on a `#[cfg(feature = ...)]` module, while the job as it stood was green.
   docs:
     runs-on: ubuntu-latest
     env:
@@ -42,7 +50,7 @@ jobs:
       - run: rustup toolchain install stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the docs
-        run: cargo doc --no-deps --workspace --document-private-items
+        run: cargo doc --no-deps --workspace --document-private-items --all-features
 
   # Opt-in live lane: the ORM against a real PostgreSQL. Kept separate so the
   # fast lane never waits on a database. It runs the two gated suites —
