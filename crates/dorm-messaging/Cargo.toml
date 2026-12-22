@@ -28,7 +28,7 @@ tracing = { workspace = true }
 async-nats = { version = "0.53", optional = true }
 # The AMQP backend's client (RabbitMQ and any AMQP 0-9-1 broker), pulled only when
 # the `amqp` feature is on (ADR 0052).
-lapin = { version = "2.5", optional = true }
+lapin = { version = "4.13", optional = true }
 # The Kafka backend's client — pure-Rust `rskafka` (no librdkafka/C), pulled only
 # when the `kafka` feature is on (ADR 0053).
 rskafka = { version = "0.6", optional = true }
