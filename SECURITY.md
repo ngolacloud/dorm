@@ -1,5 +1,8 @@
 # Security Policy
 
+> **DORM is archived (26 December 2026).** No fix will be released for any crate, and GitHub takes no
+> reports here. The rest of this page is kept as it was.
+
 DORM is a typed ORM: application code describes models and filters, and DORM turns them into SQL
 that runs against your PostgreSQL, SQLite or MySQL database — often carrying the credentials and
 the multi-tenant isolation of a production system. A vulnerability here isn't "a bug" — it can mean

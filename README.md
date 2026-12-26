@@ -1,5 +1,21 @@
 # DORM — the Delonix ORM
 
+> **DORM is archived (26 December 2026). It gets no more releases, fixes or support.**
+>
+> - **What still works:** the published crates stay on crates.io, and this repository and its
+>   guide stay online, read-only. A project that uses them keeps building.
+> - **Known defect, not fixed:** two concurrent saves of the same version of a row can both report
+>   success, and one of them is lost. If that can happen to you, lock the row first, in the same
+>   transaction, with SQL (`SELECT … FOR UPDATE`). The
+>   [decision record](https://ngolacloud.github.io/seiva/adr/0063-native-orm-over-sqlx/) lists others.
+> - **What replaces it:** [`seiva::orm`](https://ngolacloud.github.io/seiva/dorm/), a module of the
+>   [Seiva](https://github.com/ngolacloud/seiva) framework. It keeps the query API, runs on sqlx and speaks
+>   PostgreSQL only. It is experimental, and not in a release on crates.io yet.
+> - **How to move:** follow
+>   [From the published DORM](https://ngolacloud.github.io/seiva/howto/switch-to-dorm/#from-the-published-dorm).
+>   The history of migrations does not carry over, and SQLite and MySQL have no path.
+> - **If you stay:** the licence lets you fork it.
+
 A **Django-shaped, compile-time-typed ORM for PostgreSQL**, built on
 [`tokio-postgres`](https://docs.rs/tokio-postgres). You write models as plain
 Rust structs; DORM gives you a lazy, chainable `QuerySet`, a migration generator

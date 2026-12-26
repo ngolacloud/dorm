@@ -13,6 +13,9 @@ The workspace itself is at `0.2.0`.
 
 ## [Unreleased]
 
+DORM is archived (2026-12-26), and what is listed here will not be released. See the note in
+[README.md](README.md).
+
 ### Added
 
 - Open-source governance pack: `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1),
