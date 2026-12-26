@@ -10,7 +10,7 @@
 >   [decision record](https://ngolacloud.github.io/seiva/adr/0063-native-orm-over-sqlx/) lists others.
 > - **What replaces it:** [`seiva::orm`](https://ngolacloud.github.io/seiva/dorm/), a module of the
 >   [Seiva](https://github.com/ngolacloud/seiva) framework. It keeps the query API, runs on sqlx and speaks
->   PostgreSQL only. It is experimental, and not in a release on crates.io yet.
+>   PostgreSQL only. It is experimental, and on crates.io since `seiva` 0.7.0, with the feature `orm`.
 > - **How to move:** follow
 >   [From the published DORM](https://ngolacloud.github.io/seiva/howto/switch-to-dorm/#from-the-published-dorm).
 >   The history of migrations does not carry over, and SQLite and MySQL have no path.
