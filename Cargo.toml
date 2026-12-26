@@ -72,7 +72,7 @@ tokio = { version = "1" }
 uuid = { version = "1" }
 chrono = { version = "0.4", default-features = false }
 tokio-postgres = { version = "0.7" }
-deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 # TLS backends for the PostgreSQL connection (ADR 0004), both optional and
 # selected by a dorm-core feature. rustls is pure Rust (ring provider → no C,
 # builds offline/static); openssl uses the system libssl for DBAs who prefer it.
